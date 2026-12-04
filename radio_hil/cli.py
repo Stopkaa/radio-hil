@@ -7,28 +7,29 @@ Examples:
     radio-hil list
     radio-hil flash -b nrf52840dk-1 nrf52840dk-2 -f app.elf
     radio-hil build-flash -b nrf52840dk-2 frdm-kw41z-1 -f examples/basic/hello-world
+    radio-hil build-flash -b openmote-b-1 -f examples/basic/hello-world --radio cc2538_rf
     radio-hil term nrf52840dk-1
     radio-hil serial nrf52840dk-1          (raw serial over stdin/stdout, for scripts)
-    radio-hil reset -b nrf52840dk-1        (or -a for all, -u for all in use)
-    radio-hil poweroff -a                  (or -b <names>, -u)
+    radio-hil ping -b nrf52840dk-2 samr21-xpro-1 -s 10 -c 10 -i 30
+    radio-hil reset -b nrf52840dk-1        (or -a for all)
+    radio-hil poweroff -a                  (or -b <names>)
     radio-hil poweron -b frdm-kw41z-1
     radio-hil poweroff -p radio-hil-2      (all boards of a Pi, or -p 2)
 
-Board names are <RIOT board>-<n>, where n is the trailing number of the
-Pi's host name (radio-hil-1 -> 1, radio-hil-2 -> 2). Hosts without a
-trailing number get their position in the host list instead. If a Pi has
-a board type more than once, the boards get a letter in the order of their
-USB port: nrf52840dk-1a, nrf52840dk-1b.
+Board names are <RIOT board>-<n>, where n is the trailing number of the Pi's host name
+(radio-hil-1 -> 1, radio-hil-2 -> 2). If a Pi has a board type more than once, the boards get
+a letter: nrf52840dk-1a, nrf52840dk-1b.
 
-The Pis are reached as ssh hosts radio-hil-1, radio-hil-2 (set them up in
-~/.ssh/config), or set RADIO_HIL_HOSTS="host1 host2 ...".
+The Pis are reached as ssh hosts radio-hil-1, radio-hil-2 (set them up in ~/.ssh/config), or
+set RADIO_HIL_HOSTS="pi-1 pi-2 ..." (names ending in -<n>).
 power/reset need radio-hil-power installed on the Pis.
+build-flash builds every board with the make variables of its radio from radios.yaml (next to
+this package, or RADIO_HIL_RADIOS=<file>).
 flash, build-flash, poweron, poweroff and reset work on all given boards at the same time.
 
-Note: build-flash builds with your local RIOT checkout, but flashing and
-the terminal go through the RIOT checkout on the Pis (PI_APP). Keep both
-roughly in sync, otherwise flasher configs or programmer flags may differ
-and flashing fails in confusing ways.
+Note: build-flash builds with your local RIOT checkout, but flashing and the terminal go
+through the RIOT checkout on the Pis (PI_APP). Keep both roughly in sync, otherwise flasher
+configs or programmer flags may differ and flashing fails in confusing ways.
 """
 
 import argparse
@@ -43,54 +44,37 @@ import sys
 import threading
 from concurrent.futures import ThreadPoolExecutor
 
-try:
-    import argcomplete
-    from argcomplete.completers import DirectoriesCompleter, FilesCompleter
-except ImportError:          # completion is optional, the CLI works without it
-    argcomplete = None
+import argcomplete
+import yaml
+from argcomplete.completers import DirectoriesCompleter, FilesCompleter
 
 HOSTS = os.environ.get("RADIO_HIL_HOSTS", "radio-hil-1 radio-hil-2").split()
 CACHE = os.path.expanduser("~/.cache/radio-hil/boards.json")
+# The radios of the HIL and the boards that carry them (see radios.yaml)
+RADIOS_FILE = os.environ.get("RADIO_HIL_RADIOS") or os.path.join(
+    os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "radios.yaml")
 # Give up quickly on Pis that are switched off or unreachable
 SSH_OPTS = ["-o", "ConnectTimeout=3"]
 # Any RIOT application on the Pis, only used as make context for flash/term
 PI_APP = "/srv/radio-hil/RIOT/examples/basic/hello-world"
-# Serial port of the board's flasher and shell. inet-nm sets NM_PORT to the
-# first interface of a USB device; boards whose UART is on another interface
-# of a multi-port chip are listed here (OpenMote-B: FT2232, UART on the 2nd).
-PORT_VAR = {"openmote-b": "NM_PORT_1"}
 
-
-# Boards flashed without DEBUG_ADAPTER_ID. OpenOCD on the Pis crashes
-# ("buffer overflow detected") when given the 48-character serial number of
-# the pba-d-01-kw2x's DAPLink. Fine as long as each Pi has one of them.
-NO_ADAPTER_ID = {"pba-d-01-kw2x"}
-
-# Extra make variables for flashing on the Pi ({fw} = the copied firmware).
-# Boards with the Adafruit nRF52 bootloader flash with uf2conv by default,
-# which needs the bootloader's USB drive mounted, and nothing mounts it on
-# the Pis. adafruit-nrfutil flashes over the serial port instead (needs
-# 'adafruit-nrfutil' on the Pi and a .hex firmware).
+# Extra make variables for flashing on the Pi ({fw} = the copied firmware). Boards with the
+# Adafruit nRF52 bootloader flash with uf2conv by default, which needs the bootloader's USB
+# drive mounted, and nothing mounts it on the Pis. adafruit-nrfutil flashes over the serial
+# port instead (needs 'adafruit-nrfutil' on the Pi and a .hex firmware).
 _NRFUTIL = "PROGRAMMER=adafruit-nrfutil HEXFILE={fw}"
 FLASH_VARS = {
     "adafruit-feather-nrf52840-sense": _NRFUTIL,
     "adafruit-feather-nrf52840-express": _NRFUTIL,
-    "seeedstudio-xiao-nrf52840": _NRFUTIL,
-    "seeedstudio-xiao-nrf52840-sense": _NRFUTIL,
 }
 
 
-def port_of(board):
-    """Shell variable (set by inet-nm on the Pi) holding the board's serial port."""
-    return "$" + PORT_VAR.get(board, "NM_PORT")
+PRINT_LOCK = threading.Lock()
 
 
 def die(msg):
     print(f"radio-hil: {msg}", file=sys.stderr)
     sys.exit(1)
-
-
-PRINT_LOCK = threading.Lock()
 
 
 def warn(msg):
@@ -108,27 +92,13 @@ def out(text, prefix=""):
 def parallel(func, items):
     """Run func(item) for all items at the same time, return the results in order."""
     items = list(items)
-    if len(items) <= 1:
-        return [func(item) for item in items]
     with ThreadPoolExecutor(max_workers=len(items)) as pool:
         return list(pool.map(func, items))
 
 
 def ssh(host, cmd, tty=False, capture=False):
-    args = ["ssh", *SSH_OPTS] + (["-t"] if tty else []) + [host, cmd]
+    args = ["ssh"] + SSH_OPTS + (["-t"] if tty else []) + [host, cmd]
     return subprocess.run(args, text=True, capture_output=capture)
-
-
-def ssh_stream(host, cmd, prefix=""):
-    """Run cmd on host, print its output line by line (with prefix), return all of it."""
-    proc = subprocess.Popen(["ssh", *SSH_OPTS, host, cmd], stdout=subprocess.PIPE,
-                            stderr=subprocess.STDOUT, text=True)
-    lines = []
-    for line in proc.stdout:
-        out(line, prefix)
-        lines.append(line)
-    proc.wait()
-    return "".join(lines)
 
 
 @functools.lru_cache(maxsize=None)
@@ -144,8 +114,6 @@ def entry(name):
     boards = load_boards()
     if name not in boards:
         die(f"unknown board '{name}' (known: {', '.join(sorted(boards))})")
-    if not isinstance(boards[name], dict) or "host" not in boards[name]:
-        die("board list is outdated, run 'radio-hil fetch' again")
     return boards[name]
 
 
@@ -160,30 +128,16 @@ def group_by_host(names):
 
 # --- fetch / list -----------------------------------------------------------
 
-def host_number(host, position):
-    """Trailing number of the host name (radio-hil-2 -> 2), else position."""
-    m = re.search(r"-(\d+)$", host)
-    return int(m.group(1)) if m else position
+def host_number(host):
+    """Trailing number of the host name (radio-hil-2 -> 2)."""
+    return int(host.rsplit("-", 1)[1])
 
 
-SPLIT = "#RADIO-HIL-SPLIT#"
-
-
-def port_key(id_path):
-    """Sort key for a USB location: '...-usb-0:1.3.4.4.2' -> (1, 3, 4, 4, 2)."""
-    tail = id_path.rsplit(":", 1)[-1] if id_path else ""
-    return tuple(int(p) for p in tail.split(".") if p.isdigit())
-
-
-def name_boards(host, idx, nodes, location_cache):
+def name_boards(host, idx, nodes):
     """[(name, node)] for the boards of one Pi.
 
-    A board type that exists once is <board>-<idx>. Several of one type get a
-    letter in the order of their USB port (from inet-nm's location cache), so
-    a board keeps its name as long as it stays in the same port:
-    nrf52840dk-1a, nrf52840dk-1b. Boards without a known port come last."""
-    port_of_uid = {e["node_uid"]: port_key(e["id_path"])
-                   for e in location_cache if e.get("state") != "missing"}
+    A board type that exists once is <board>-<idx>. Several of one type get a letter in the
+    order of their inet-nm uid: nrf52840dk-1a, nrf52840dk-1b."""
     by_type, seen = {}, set()
     for n in nodes:
         if n.get("ignore"):
@@ -199,10 +153,7 @@ def name_boards(host, idx, nodes, location_cache):
         if len(group) == 1:
             named.append((f"{board}-{idx}", group[0]))
             continue
-        group.sort(key=lambda n: (n["uid"] not in port_of_uid,
-                                  port_of_uid.get(n["uid"], ()), n["uid"]))
-        if len(group) > 26:
-            warn(f"{host} has more than 26 {board}, only the first 26 are used")
+        group.sort(key=lambda n: n["uid"])
         for letter, n in zip("abcdefghijklmnopqrstuvwxyz", group):
             named.append((f"{board}-{idx}{letter}", n))
     return named
@@ -210,22 +161,13 @@ def name_boards(host, idx, nodes, location_cache):
 
 def cmd_fetch():
     boards = {}
-    numbers = {}
-    for position, host in enumerate(HOSTS, start=1):
-        idx = host_number(host, position)
-        if idx in numbers:
-            die(f"{host} and {numbers[idx]} both map to number {idx}, "
-                f"rename one of them in RADIO_HIL_HOSTS")
-        numbers[idx] = host
+    for host in HOSTS:
         cfg = "${NM_CONFIG_DIR:-/etc/inet-nm}"
-        res = ssh(host, f"cat {cfg}/nodes.json && echo '{SPLIT}' && "
-                        f"(cat {cfg}/location_cache.json 2>/dev/null || echo '[]')",
-                  capture=True)
+        res = ssh(host, f"cat {cfg}/nodes.json", capture=True)
         if res.returncode != 0:
             warn(f"{host} not reachable, skipped ({res.stderr.strip()})")
             continue
-        nodes_txt, cache_txt = res.stdout.split(SPLIT)
-        for name, n in name_boards(host, idx, json.loads(nodes_txt), json.loads(cache_txt)):
+        for name, n in name_boards(host, host_number(host), json.loads(res.stdout)):
             boards[name] = {"uid": n["uid"], "board": n["board"], "host": host}
     if not boards:
         die("no boards fetched")
@@ -257,29 +199,56 @@ def resolve_pi(pi):
     """Host for a Pi given as host name (radio-hil-2) or number (2)."""
     if pi in HOSTS:
         return pi
-    for position, host in enumerate(HOSTS, start=1):
-        if pi.isdigit() and host_number(host, position) == int(pi):
+    for host in HOSTS:
+        if pi.isdigit() and host_number(host) == int(pi):
             return host
     die(f"unknown Pi '{pi}' (known: {', '.join(HOSTS)})")
-
-
-def completer(arg, func):
-    """Attach a tab completer to an argparse argument (no-op without argcomplete)."""
-    if argcomplete:
-        arg.completer = func
 
 
 def cmd_list():
     """Board names, grouped by the Pi they are connected to."""
     by_host = {}
     for name, e in load_boards().items():
-        by_host.setdefault(e.get("host", "?") if isinstance(e, dict) else "?", []).append(name)
-    order = [h for h in HOSTS if h in by_host] + sorted(set(by_host) - set(HOSTS))
-    for i, host in enumerate(order):
+        by_host.setdefault(e["host"], []).append(name)
+    for i, host in enumerate(sorted(by_host)):
         names = sorted(by_host[host])
         print(("\n" if i else "") + f"{host} ({len(names)} board{'s' if len(names) != 1 else ''}):")
         for name in names:
             print(f"  {name}")
+
+
+# --- radios -----------------------------------------------------------------
+
+@functools.lru_cache(maxsize=None)
+def load_radios():
+    """{radio: {'boards': [...], 'make': {...}, ...}} from radios.yaml."""
+    with open(RADIOS_FILE) as fh:
+        return (yaml.safe_load(fh) or {}).get("radios") or {}
+
+
+def radio_of(name, radio=None):
+    """The radio a board is built for: the given one, else the first in radios.yaml that lists
+    the board, else None (no extra make variables)."""
+    radios = load_radios()
+    if radio:
+        if radio not in radios:
+            die(f"unknown radio '{radio}' (known: {', '.join(radios)})")
+        return radio
+    return next((r for r, cfg in radios.items() if name in (cfg.get("boards") or [])), None)
+
+
+def radio_env(radio):
+    """Environment for make with the make variables of the radio. As environment variables
+    they add to what the board sets; USEMODULE adds to a USEMODULE that is already set (e.g. by
+    a test script)."""
+    env = os.environ.copy()
+    make = dict((load_radios().get(radio) or {}).get("make") or {}) if radio else {}
+    for key, value in make.items():
+        value = " ".join(map(str, value)) if isinstance(value, list) else str(value)
+        if key == "USEMODULE" and env.get("USEMODULE"):
+            value = f"{env['USEMODULE']} {value}"
+        env[key] = value
+    return env
 
 
 # --- flash / build-flash ----------------------------------------------------
@@ -300,9 +269,8 @@ def flash(name, firmware, prefix=""):
     # copy the files into an own folder on the Pi, keeping their layout
     remote_dir = f"/tmp/{getpass.getuser()}-{name}"
     tar = subprocess.Popen(["tar", "-C", fw_dir, "-cf", "-", *files], stdout=subprocess.PIPE)
-    copy = subprocess.run(["ssh", *SSH_OPTS, host,
-                           f"rm -rf {remote_dir} && mkdir -p {remote_dir} && "
-                           f"tar -C {remote_dir} -xf -"], stdin=tar.stdout)
+    copy = subprocess.run(["ssh", *SSH_OPTS, host, f"rm -rf {remote_dir} && mkdir -p "
+                           f"{remote_dir} && tar -C {remote_dir} -xf -"], stdin=tar.stdout)
     tar.stdout.close()
     if tar.wait() != 0 or copy.returncode != 0:
         warn(f"copying the firmware to {host} failed")
@@ -313,13 +281,17 @@ def flash(name, firmware, prefix=""):
         warn(f"'{name}' needs a .hex firmware, got {os.path.basename(firmware)}")
         return False
     extra = f"{extra} " if extra else ""
-    adapter = "" if e["board"] in NO_ADAPTER_ID else "DEBUG_ADAPTER_ID=$NM_SERIAL "
+    adapter = "DEBUG_ADAPTER_ID=$NM_SERIAL "
     bindir = f"BINDIR={remote_dir} " if esp else ""
-    make = (f"make -C {PI_APP} BOARD=$NM_BOARD {adapter}{bindir}{extra}PORT={port_of(e['board'])} "
+    make = (f"make -C {PI_APP} BOARD=$NM_BOARD {adapter}{bindir}{extra}PORT=$NM_PORT "
             f"FLASHFILE={remote} flash-only")
-    # remove the copied firmware afterwards, whatever the result
-    res = ssh_stream(host, f"inet-nm-exec {shlex.quote(make)} -d {uid}; "
-                           f"rm -rf {shlex.quote(remote_dir)}", prefix)
+    out(f"==> flashing {name} with {os.path.basename(firmware)} on {host} ...", prefix)
+    # remove the copied firmware afterwards, whatever the result; 2>&1 keeps errors in the
+    # output in the right order
+    proc = ssh(host, f"{{ inet-nm-exec {shlex.quote(make)} -d {uid}; "
+                     f"rm -rf {shlex.quote(remote_dir)}; }} 2>&1", capture=True)
+    res = proc.stdout
+    out(res + proc.stderr, prefix)        # stderr: only errors of ssh itself
     if "RESULT:" not in res:
         warn(f"'{name}' was not flashed, it is in use by someone else or not connected")
         return False
@@ -350,30 +322,32 @@ def cmd_flash(names, firmware):
     print(f"==> flashed: {', '.join(names)}")
 
 
-def build(app, board):
-    """Build app for board, returns the file the board's flasher needs."""
+def build(app, board, radio=None):
+    """Build app for board (with the make variables of the radio), returns the file the
+    board's flasher needs."""
+    env = radio_env(radio)
+    if radio:      # own folder per radio: the OpenMote-B radios have the same BOARD
+        env["BINDIR"] = os.path.join(os.path.abspath(app), "bin", f"{board}-{radio}")
+        print(f"==> building {board} for {radio}")
     jobs = f"-j{os.cpu_count() or 1}"
-    if subprocess.run(["make", jobs, "-C", app, f"BOARD={board}"]).returncode != 0:
+    if subprocess.run(["make", jobs, "-C", app, f"BOARD={board}"], env=env).returncode != 0:
         die(f"build for {board} failed")
     # ask RIOT which file the flasher of this board needs (.elf, .bin, .hex)
     res = subprocess.run(["make", "-s", "--no-print-directory", "-C", app, f"BOARD={board}",
-                          "info-debug-variable-FLASHFILE"], capture_output=True, text=True)
+                          "info-debug-variable-FLASHFILE"], capture_output=True, text=True, env=env)
     firmware = res.stdout.strip().splitlines()[-1] if res.stdout.strip() else ""
     if res.returncode != 0 or not firmware:
         die(f"could not determine the flash file for {board}:\n{res.stderr}")
-    if not os.path.isfile(firmware):
-        die(f"build for {board} did not produce '{firmware}'")
     return firmware
 
 
-def cmd_build_flash(names, app):
-    boards = {name: entry(name)["board"] for name in names}   # fails early on typos
+def cmd_build_flash(names, app, radio=None):
+    # (board type, radio) of every board; fails early on typos
+    builds = {name: (entry(name)["board"], radio_of(name, radio)) for name in names}
     firmware = {}
-    for board in dict.fromkeys(boards.values()):              # build each type once
-        firmware[board] = build(app, board)
-    for name, board in boards.items():
-        print(f"==> flashing {name} with {firmware[board]}")
-    failed = flash_all({name: firmware[board] for name, board in boards.items()})
+    for key in dict.fromkeys(builds.values()):                # build each once
+        firmware[key] = build(app, *key)
+    failed = flash_all({name: firmware[key] for name, key in builds.items()})
     if failed:
         die(f"not flashed: {', '.join(failed)}")
     print(f"==> flashed: {', '.join(names)}")
@@ -383,37 +357,35 @@ def cmd_build_flash(names, app):
 
 def cmd_term(name):
     e = entry(name)
-    make = f"make -C {PI_APP} BOARD=$NM_BOARD PORT={port_of(e['board'])} term"
-    # The Pi may not know the local terminal type (e.g. xterm-kitty) and
-    # tmux refuses to start then, so always use a type every system knows.
-    # Own tmux session per board (-n), otherwise a second 'term' takes over
-    # the session of the first one.
+    make = f"make -C {PI_APP} BOARD=$NM_BOARD PORT=$NM_PORT term"
+    # The Pi may not know the local terminal type (e.g. xterm-kitty) and tmux refuses to start
+    # then, so always use a type every system knows. Own tmux session per board (-n), otherwise
+    # a second 'term' takes over the session of the first one.
     ssh(e["host"], f"TERM=xterm-256color inet-nm-tmux -n {name} -d {e['uid']} "
                    f"-x {shlex.quote(make)}", tty=True)
 
 
 # --- serial -----------------------------------------------------------------
 
-SERIAL_BAUD = 115200
-
-
 def serial_port(e):
-    """Device path of the board's serial port on its Pi (e.g. /dev/ttyACM1)."""
-    var = PORT_VAR.get(e["board"], "NM_PORT")
+    """Serial port of the board on its Pi (e.g. /dev/ttyACM1) and its baud rate, the one RIOT
+    uses for the board (BAUD, as 'make term' does)."""
+    baud = (f"make -s --no-print-directory -C {PI_APP} BOARD=$NM_BOARD "
+            f"info-debug-variable-BAUD 2>/dev/null | tail -n 1")
     # -F: do not lock the board, only ask inet-nm for its port
-    res = ssh(e["host"], f"inet-nm-exec -F 'echo RADIO_HIL_PORT=${var}' -d {e['uid']}",
-              capture=True)
+    res = ssh(e["host"], f"inet-nm-exec -F 'echo RADIO_HIL_PORT=$NM_PORT; "
+                         f"echo RADIO_HIL_BAUD=$({baud})' -d {e['uid']}", capture=True)
     m = re.search(r"RADIO_HIL_PORT=(/dev/\S+)", res.stdout)
     if not m:
         die(f"could not find the serial port of the board on {e['host']}:\n"
             f"{res.stdout}{res.stderr}")
-    return m.group(1)
+    b = re.search(r"RADIO_HIL_BAUD=(\d+)", res.stdout)
+    return m.group(1), int(b.group(1))
 
 
-# Runs on the Pi: copies bytes between stdin/stdout and the serial port,
-# both in raw mode (like 'stty raw -echo'). Python instead of socat, which
-# did not get answers from the boards. With -i (a person at a terminal),
-# Ctrl+C ends it.
+# Runs on the Pi: copies bytes between stdin/stdout and the serial port, both in raw mode (like
+# 'stty raw -echo'). Python instead of socat, which did not get answers from the boards. With
+# -i (a person at a terminal), Ctrl+C ends it.
 SERIAL_BRIDGE = r"""
 import os, select, sys, termios, tty
 port, baud, interactive = sys.argv[1], int(sys.argv[2]), sys.argv[3] == "-i"
@@ -440,40 +412,43 @@ while True:
 """
 
 
+def serial_ssh(e, interactive):
+    """ssh command that connects stdin/stdout to the board's serial port, and the port."""
+    port, baud = serial_port(e)
+    mode = "-i" if interactive else "-"
+    remote = f"python3 -c {shlex.quote(SERIAL_BRIDGE)} {shlex.quote(port)} {baud} {mode}"
+    # -tt: a terminal on both ends, so no local echo and no line buffering
+    return ["ssh", *SSH_OPTS, "-tt", "-o", "LogLevel=QUIET", e["host"], remote], port
+
+
 def cmd_serial(name):
     """Connect stdin/stdout to the board's serial port, without tmux and locks.
 
-    Meant for scripts (riotctrl/pexpect) that need the raw RIOT shell. On a
-    terminal it works too; leave with Ctrl+C."""
+    Meant for scripts (riotctrl/pexpect) that need the raw RIOT shell. On a terminal it works
+    too; leave with Ctrl+C."""
     e = entry(name)
-    port = serial_port(e)
     # scripts (pexpect) also have a terminal, they set RADIO_HIL_SCRIPT=1
-    script = os.environ.get("RADIO_HIL_SCRIPT") or not sys.stdin.isatty()
-    interactive = "-" if script else "-i"
-    # -tt: a terminal on both ends, so no local echo and no line buffering
-    remote = (f"python3 -c {shlex.quote(SERIAL_BRIDGE)} "
-              f"{shlex.quote(port)} {SERIAL_BAUD} {interactive}")
-    if interactive == "-i":
+    interactive = not os.environ.get("RADIO_HIL_SCRIPT") and sys.stdin.isatty()
+    args, port = serial_ssh(e, interactive)
+    if interactive:
         print(f"{name}: {port} on {e['host']}, leave with Ctrl+C", file=sys.stderr)
     sys.stdout.flush()
-    os.execvp("ssh", ["ssh", *SSH_OPTS, "-tt", "-o", "LogLevel=QUIET", e["host"], remote])
+    os.execvp("ssh", args)
 
 
 # --- power / reset ----------------------------------------------------------
 
-def power(action, names, all_boards, in_use, pis=None):
-    # radio-hil-power is installed on the Pis (/usr/local/bin);
-    # -a (all) and -u (in use) are resolved there
-    if all_boards or in_use:
-        flag = "-a" if all_boards else "-u"
-        jobs = {host: flag for host in HOSTS}
+def power(action, names, all_boards, pis=None):
+    # radio-hil-power is installed on the Pis (/usr/local/bin); -a (all) is resolved there
+    if all_boards:
+        jobs = {host: "-a" for host in HOSTS}
     elif pis:
         jobs = {resolve_pi(pi): "-a" for pi in pis}       # all boards of these Pis
     elif names:
         jobs = {host: " ".join(uid for _, uid in members)
                 for host, members in group_by_host(names).items()}
     else:
-        die("give boards with -b, Pis with -p, -a for all or -u for all in use")
+        die("give boards with -b, Pis with -p or -a for all")
     def run(job):
         host, arg = job
         res = ssh(host, f"radio-hil-power {action} {arg}", capture=True)
@@ -482,58 +457,68 @@ def power(action, names, all_boards, in_use, pis=None):
             warn(f"{host}: power {action} failed: {res.stderr.strip()}")
         return res.returncode == 0
 
-    # all Pis at the same time; on one Pi radio-hil-power switches its
-    # boards together anyway
+    # all Pis at the same time; on one Pi radio-hil-power switches its boards together anyway
     if not all(parallel(run, jobs.items())):
         sys.exit(1)
 
 
 # --- main -------------------------------------------------------------------
 
-def main():
-    parser = argparse.ArgumentParser(
-        prog="radio-hil", description=__doc__,
-        formatter_class=argparse.RawDescriptionHelpFormatter)
+def make_parser():
+    parser = argparse.ArgumentParser(prog="radio-hil", description=__doc__,
+                                     formatter_class=argparse.RawDescriptionHelpFormatter)
+
     sub = parser.add_subparsers(dest="cmd", required=True)
 
     sub.add_parser("fetch", help="get the boards of all Pis")
     sub.add_parser("list", help="show the fetched boards")
 
     p = sub.add_parser("flash", help="copy a firmware file to the Pi and flash it")
-    completer(p.add_argument("-b", "--boards", nargs="+", required=True, metavar="NAME"),
-              complete_boards)
+    arg = p.add_argument("-b", "--boards", nargs="+", required=True, metavar="NAME")
+    arg.completer = complete_boards
     arg = p.add_argument("-f", "--file", required=True, help="firmware file (.elf/.bin/.hex)")
-    if argcomplete:
-        completer(arg, FilesCompleter(allowednames=("elf", "bin", "hex")))
+    arg.completer = FilesCompleter(allowednames=("elf", "bin", "hex"))
 
     p = sub.add_parser("build-flash", help="build an application and flash it")
-    completer(p.add_argument("-b", "--boards", nargs="+", required=True, metavar="NAME"),
-              complete_boards)
+    arg = p.add_argument("-b", "--boards", nargs="+", required=True, metavar="NAME")
+    arg.completer = complete_boards
     arg = p.add_argument("-f", "--folder", required=True, help="RIOT application folder")
-    if argcomplete:
-        completer(arg, DirectoriesCompleter())
+    arg.completer = DirectoriesCompleter()
+    p.add_argument("--radio", help="build for this radio of radios.yaml "
+                                   "(default: the first one that lists the board)")
 
     p = sub.add_parser("term", help="open the RIOT shell of a board")
-    completer(p.add_argument("board", metavar="NAME"), complete_boards)
+    p.add_argument("board", metavar="NAME").completer = complete_boards
 
     p = sub.add_parser("serial", help="raw serial connection to a board (for scripts)")
-    completer(p.add_argument("board", metavar="NAME"), complete_boards)
+    p.add_argument("board", metavar="NAME").completer = complete_boards
+
+    p = sub.add_parser("ping", help="build, flash and let two boards ping each other")
+    arg = p.add_argument("-b", "--boards", nargs=2, required=True, metavar="NAME")
+    arg.completer = complete_boards
+    arg = p.add_argument("-f", "--folder", default="examples/networking/gnrc/networking",
+                         help="RIOT application folder (default: %(default)s)")
+    arg.completer = DirectoriesCompleter()
+    p.add_argument("-s", "--size", type=int, default=10, help="payload in bytes (default: 10)")
+    p.add_argument("-c", "--count", type=int, default=10, help="pings each way (default: 10)")
+    p.add_argument("-i", "--interval", type=int, default=30, help="ms between pings (default: 30)")
 
     for cmd, text in (("reset", "power cycle boards (off and on again)"),
                       ("poweron", "switch the USB power of boards on"),
                       ("poweroff", "switch the USB power of boards off")):
         p = sub.add_parser(cmd, help=text)
         g = p.add_mutually_exclusive_group(required=True)
-        completer(g.add_argument("-b", "--boards", nargs="+", metavar="NAME"),
-                  complete_boards)
-        completer(g.add_argument("-p", "--pis", nargs="+", metavar="PI",
-                                 help="all boards of these Pis (host name or number)"),
-                  complete_pis)
+        g.add_argument("-b", "--boards", nargs="+", metavar="NAME").completer = complete_boards
+        arg = g.add_argument("-p", "--pis", nargs="+", metavar="PI",
+                             help="all boards of these Pis (host name or number)")
+        arg.completer = complete_pis
         g.add_argument("-a", "--all", action="store_true", help="all boards")
-        g.add_argument("-u", "--used", action="store_true", help="all boards in use")
+    return parser
 
-    if argcomplete:
-        argcomplete.autocomplete(parser)
+
+def main():
+    parser = make_parser()
+    argcomplete.autocomplete(parser)
     args = parser.parse_args()
     if args.cmd == "fetch":
         cmd_fetch()
@@ -542,17 +527,20 @@ def main():
     elif args.cmd == "flash":
         cmd_flash(args.boards, args.file)
     elif args.cmd == "build-flash":
-        cmd_build_flash(args.boards, args.folder)
+        cmd_build_flash(args.boards, args.folder, args.radio)
     elif args.cmd == "term":
         cmd_term(args.board)
     elif args.cmd == "serial":
         cmd_serial(args.board)
+    elif args.cmd == "ping":
+        from radio_hil.ping import cmd_ping      # needs breamctrl, only for this command
+        cmd_ping(args.boards, args.folder, args.size, args.count, args.interval)
     elif args.cmd == "reset":
-        power("reset", args.boards, args.all, args.used, args.pis)
+        power("reset", args.boards, args.all, args.pis)
     elif args.cmd == "poweron":
-        power("on", args.boards, args.all, args.used, args.pis)
+        power("on", args.boards, args.all, args.pis)
     elif args.cmd == "poweroff":
-        power("off", args.boards, args.all, args.used, args.pis)
+        power("off", args.boards, args.all, args.pis)
 
 
 if __name__ == "__main__":

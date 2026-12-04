@@ -28,7 +28,7 @@ Host radio-hil-2
 ```
 
 Check with `ssh radio-hil-1 true`. Other host names can be set with
-`RADIO_HIL_HOSTS="host1 host2"`.
+`RADIO_HIL_HOSTS="pi-1 pi-2"`; they have to end in `-<number>`.
 
 ## Install
 
@@ -131,7 +131,6 @@ Reset and power:
 
 ```sh
 radio-hil reset -b nrf52840dk-1  # power off and on, like the reset button
-radio-hil reset -u               # all boards currently in use
 radio-hil poweroff -a            # all boards off
 radio-hil poweron -b frdm-kw41z-1
 radio-hil poweroff -p radio-hil-2 # all boards of one Pi (or -p 2)
@@ -177,9 +176,8 @@ capture in Wireshark also stops it on the Pi.
 A board is called `<RIOT board>-<n>`, where `n` is the number of the Pi it is
 connected to: the `nrf52840dk` at `radio-hil-1` is `nrf52840dk-1`.
 
-If a Pi has a board type more than once, the boards get a letter in the order
-of their USB port: `nrf52840dk-1a`, `nrf52840dk-1b`. A board keeps its name as
-long as it stays in the same port. Boards without a serial number (OpenMote-B)
+If a Pi has a board type more than once, the boards get a letter:
+`nrf52840dk-1a`, `nrf52840dk-1b`. Boards without a serial number (OpenMote-B)
 cannot be told apart, so only one of them per Pi.
 
 ## Good to know
