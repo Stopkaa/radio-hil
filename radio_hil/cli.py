@@ -11,6 +11,9 @@ Examples:
     radio-hil term nrf52840dk-1
     radio-hil serial nrf52840dk-1          (raw serial over stdin/stdout, for scripts)
     radio-hil ping -b nrf52840dk-2 samr21-xpro-1 -s 10 -c 10 -i 30
+    source <(radio-hil env samr30-xpro-2)  (then 'make flash term' in a RIOT app uses this board)
+    source <(radio-hil env)                (then: make BOARD=samr21-xpro RADIO_HIL_NODE=samr21-xpro-1 flash term)
+    source <(radio-hil env --unset)        (undo it)
     radio-hil reset -b nrf52840dk-1        (or -a for all)
     radio-hil poweroff -a                  (or -b <names>)
     radio-hil poweron -b frdm-kw41z-1
@@ -221,7 +224,10 @@ def cmd_list():
 
 @functools.lru_cache(maxsize=None)
 def load_radios():
-    """{radio: {'boards': [...], 'make': {...}, ...}} from radios.yaml."""
+    """{radio: {'boards': [...], 'make': {...}, ...}} from radios.yaml ({} if there is none,
+    e.g. installed with pip: then no board gets extra make variables)."""
+    if not os.path.exists(RADIOS_FILE):
+        return {}
     with open(RADIOS_FILE) as fh:
         return (yaml.safe_load(fh) or {}).get("radios") or {}
 
@@ -462,6 +468,62 @@ def power(action, names, all_boards, pis=None):
         sys.exit(1)
 
 
+# --- env --------------------------------------------------------------------
+
+# Without a board: make takes the board from RADIO_HIL_NODE on every call, like IOTLAB_NODE.
+# The check stops 'make flash' when RADIO_HIL_NODE is missing or not a $(BOARD).
+_NODE = ("$(or $(filter $(BOARD)-%,$(RADIO_HIL_NODE)),$(error set RADIO_HIL_NODE to a "
+         "$(BOARD) of 'radio-hil list', e.g. make BOARD=$(BOARD) RADIO_HIL_NODE=$(BOARD)-1))")
+
+
+def cmd_env(name=None, radio=None, unset=False):
+    """Print shell commands that make RIOT's 'make flash', 'make term' and 'make reset' use the
+    HIL. With a board: always that board, plus the make variables of its radio from
+    radios.yaml. Without: the board given per call as RADIO_HIL_NODE. With unset: undo it.
+    Use: source <(radio-hil env samr30-xpro-2), source <(radio-hil env),
+         source <(radio-hil env --unset)"""
+    # what an earlier 'radio-hil env' set (it lists it in RADIO_HIL_ENV): undo it first, so
+    # that e.g. the USEMODULE of a nucleo does not stay when switching to another board
+    previous = os.environ.get("RADIO_HIL_ENV", "").split()
+    if previous:
+        print(f"unset {' '.join(previous)} RADIO_HIL_ENV")
+    if unset:
+        if not previous:
+            print("radio-hil: nothing to undo, 'radio-hil env' was not used in this shell",
+                  file=sys.stderr)
+        return
+    if name is None:
+        env = {
+            "FLASHER": "radio-hil",
+            "FFLAGS": f"flash -b {_NODE} -f $(FLASHFILE)",
+            "TERMPROG": "radio-hil",
+            "TERMFLAGS": f"term {_NODE}",
+            "RESET": "radio-hil",
+            "RESET_FLAGS": f"reset -b {_NODE}",
+        }
+        print("# then: make BOARD=<board> RADIO_HIL_NODE=<name> flash term")
+    else:
+        e = entry(name)
+        env = {
+            "RADIO_HIL_BOARD": name,
+            "BOARD": e["board"],
+            "FLASHER": "radio-hil",
+            "FFLAGS": f"flash -b {name} -f $(FLASHFILE)",     # make fills in FLASHFILE
+            "TERMPROG": "radio-hil",
+            "TERMFLAGS": f"term {name}",
+            "RESET": "radio-hil",
+            "RESET_FLAGS": f"reset -b {name}",                # power cycle
+        }
+        make = (load_radios().get(radio_of(name, radio)) or {}).get("make") or {}
+        for key, value in make.items():
+            env[key] = " ".join(map(str, value)) if isinstance(value, list) else str(value)
+        print(f"# then: make flash term (for {name})")
+    print("# undo with: source <(radio-hil env --unset)")
+    for key, value in env.items():
+        print(f"export {key}={shlex.quote(value)}")
+    print(f"export RADIO_HIL_ENV={shlex.quote(' '.join(env))}")
+
+
 # --- main -------------------------------------------------------------------
 
 def make_parser():
@@ -492,6 +554,16 @@ def make_parser():
 
     p = sub.add_parser("serial", help="raw serial connection to a board (for scripts)")
     p.add_argument("board", metavar="NAME").completer = complete_boards
+
+    p = sub.add_parser("env", help="shell exports so that 'make flash/term/reset' use the HIL: "
+                                   "source <(radio-hil env [NAME])")
+    arg = p.add_argument("board", metavar="NAME", nargs="?",
+                         help="always this board; without: RADIO_HIL_NODE=<name> per make call")
+    arg.completer = complete_boards
+    p.add_argument("--radio", help="make variables of this radio of radios.yaml "
+                                   "(default: the first one that lists the board)")
+    p.add_argument("--unset", action="store_true",
+                   help="undo an earlier 'radio-hil env': source <(radio-hil env --unset)")
 
     p = sub.add_parser("ping", help="build, flash and let two boards ping each other")
     arg = p.add_argument("-b", "--boards", nargs=2, required=True, metavar="NAME")
@@ -532,6 +604,8 @@ def main():
         cmd_term(args.board)
     elif args.cmd == "serial":
         cmd_serial(args.board)
+    elif args.cmd == "env":
+        cmd_env(args.board, args.radio, args.unset)
     elif args.cmd == "ping":
         from radio_hil.ping import cmd_ping      # needs breamctrl, only for this command
         cmd_ping(args.boards, args.folder, args.size, args.count, args.interval)
