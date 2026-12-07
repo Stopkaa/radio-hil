@@ -136,6 +136,26 @@ radio-hil poweron -b frdm-kw41z-1
 radio-hil poweroff -p radio-hil-2 # all boards of one Pi (or -p 2)
 ```
 
+`build-flash` builds every board with the make variables of its radio from
+[`radios.yaml`](radios.yaml) (the first radio that lists the board, or pick one
+with `--radio`, e.g. `--radio cc2538_rf`). Another file can be set with
+`RADIO_HIL_RADIOS=<file>`.
+
+Use the HIL from plain `make` in a RIOT application:
+
+```sh
+source <(radio-hil env samr30-xpro-2)   # then 'make flash term' uses this board
+source <(radio-hil env)                 # then: make BOARD=samr21-xpro RADIO_HIL_NODE=samr21-xpro-1 flash term
+source <(radio-hil env --unset)         # undo it
+```
+
+Let two boards ping each other (builds and flashes
+`examples/networking/gnrc/networking`, needs `breamctrl`):
+
+```sh
+radio-hil ping -b nrf52840dk-2 samr21-xpro-1 -s 10 -c 10 -i 30   # payload bytes, count, interval in ms
+```
+
 `flash`, `build-flash`, `poweron`, `poweroff` and `reset` work on all given boards at the
 same time. With several boards, every output line starts with `[board name]`.
 
