@@ -74,7 +74,7 @@ def ssh(host, cmd, tty=False, capture=False):
     return subprocess.run(args, text=True, capture_output=capture)
 
 
-@functools.lru_cache(maxsize=None)
+@functools.cache
 def load_boards():
     try:
         with open(CACHE) as fh:
@@ -162,37 +162,22 @@ def complete_boards(prefix, parsed_args, **_):
     return [name for name in sorted(boards) if name.startswith(prefix) and name not in given]
 
 
-def complete_pis(prefix, parsed_args, **_):
-    """Tab completion: Pi host names, without the ones already given."""
-    given = getattr(parsed_args, "pis", None) or []
-    return [h for h in HOSTS if h.startswith(prefix) and h not in given]
-
-
-def resolve_pi(pi):
-    """Host for a Pi given as host name (radio-hil-2) or number (2)."""
-    if pi in HOSTS:
-        return pi
-    for host in HOSTS:
-        if pi.isdigit() and host_number(host) == int(pi):
-            return host
-    die(f"unknown Pi '{pi}' (known: {', '.join(HOSTS)})")
-
-
 def cmd_list():
     """Board names, grouped by the Pi they are connected to."""
     by_host = {}
-    for name, e in load_boards().items():
+    for name, e in sorted(load_boards().items()):
         by_host.setdefault(e["host"], []).append(name)
-    for i, host in enumerate(sorted(by_host)):
-        names = sorted(by_host[host])
-        print(("\n" if i else "") + f"{host} ({len(names)} board{'s' if len(names) != 1 else ''}):")
+    for i, (host, names) in enumerate(sorted(by_host.items())):
+        if i:
+            print()
+        print(f"{host} ({len(names)} boards):")
         for name in names:
             print(f"  {name}")
 
 
 # --- radios -----------------------------------------------------------------
 
-@functools.lru_cache(maxsize=None)
+@functools.cache
 def load_radios():
     """{radio: {'boards': [...], 'make': {...}, ...}} from radios.yaml ({} if there is none,
     e.g. installed with pip: then no board gets extra make variables)."""
@@ -341,7 +326,7 @@ def cmd_term(name):
                    f"-x {shlex.quote(make)}", tty=True)
 
 
-# --- serial -----------------------------------------------------------------
+# --- serial port ------------------------------------------------------------
 
 def serial_port(e):
     """Serial port of the board on its Pi (e.g. /dev/ttyACM1) and its baud rate, the one RIOT
@@ -359,59 +344,6 @@ def serial_port(e):
     return m.group(1), int(b.group(1))
 
 
-# Runs on the Pi: copies bytes between stdin/stdout and the serial port, both in raw mode (like
-# 'stty raw -echo'). Python instead of socat, which did not get answers from the boards. With
-# -i (a person at a terminal), Ctrl+C ends it.
-SERIAL_BRIDGE = r"""
-import os, select, sys, termios, tty
-port, baud, interactive = sys.argv[1], int(sys.argv[2]), sys.argv[3] == "-i"
-fd = os.open(port, os.O_RDWR | os.O_NOCTTY)
-tty.setraw(fd, termios.TCSANOW)      # TCSANOW: keep what arrived
-a = termios.tcgetattr(fd)
-a[4] = a[5] = getattr(termios, "B%d" % baud)
-a[2] = (a[2] | termios.CLOCAL | termios.CREAD) & ~termios.CRTSCTS
-termios.tcsetattr(fd, termios.TCSANOW, a)
-if os.isatty(0):
-    tty.setraw(0, termios.TCSANOW)
-while True:
-    ready = select.select([0, fd], [], [])[0]
-    if 0 in ready:
-        data = os.read(0, 4096)
-        if not data or (interactive and b"\x03" in data):
-            break
-        os.write(fd, data)
-    if fd in ready:
-        data = os.read(fd, 4096)
-        if not data:
-            break
-        os.write(1, data)
-"""
-
-
-def serial_ssh(e, interactive):
-    """ssh command that connects stdin/stdout to the board's serial port, and the port."""
-    port, baud = serial_port(e)
-    mode = "-i" if interactive else "-"
-    remote = f"python3 -c {shlex.quote(SERIAL_BRIDGE)} {shlex.quote(port)} {baud} {mode}"
-    # -tt: a terminal on both ends, so no local echo and no line buffering
-    return ["ssh", *SSH_OPTS, "-tt", "-o", "LogLevel=QUIET", e["host"], remote], port
-
-
-def cmd_serial(name):
-    """Connect stdin/stdout to the board's serial port, without tmux and locks.
-
-    Meant for scripts (riotctrl/pexpect) that need the raw RIOT shell. On a terminal it works
-    too; leave with Ctrl+C."""
-    e = entry(name)
-    # scripts (pexpect) also have a terminal, they set RADIO_HIL_SCRIPT=1
-    interactive = not os.environ.get("RADIO_HIL_SCRIPT") and sys.stdin.isatty()
-    args, port = serial_ssh(e, interactive)
-    if interactive:
-        print(f"{name}: {port} on {e['host']}, leave with Ctrl+C", file=sys.stderr)
-    sys.stdout.flush()
-    os.execvp("ssh", args)
-
-
 # --- power / reset ----------------------------------------------------------
 
 def power(action, names, all_boards, pis=None):
@@ -419,7 +351,7 @@ def power(action, names, all_boards, pis=None):
     if all_boards:
         jobs = {host: "-a" for host in HOSTS}
     elif pis:
-        jobs = {resolve_pi(pi): "-a" for pi in pis}       # all boards of these Pis
+        jobs = {host: "-a" for host in HOSTS if host_number(host) in pis}
     elif names:
         jobs = {host: " ".join(uid for _, uid in members)
                 for host, members in group_by_host(names).items()}
@@ -522,9 +454,6 @@ def make_parser():
     p = sub.add_parser("term", help="open the RIOT shell of a board")
     p.add_argument("board", metavar="NAME").completer = complete_boards
 
-    p = sub.add_parser("serial", help="raw serial connection to a board (for scripts)")
-    p.add_argument("board", metavar="NAME").completer = complete_boards
-
     p = sub.add_parser("env", help="shell exports so that 'make flash/term/reset' use the HIL: "
                                    "source <(radio-hil env [NAME])")
     arg = p.add_argument("board", metavar="NAME", nargs="?",
@@ -551,9 +480,9 @@ def make_parser():
         p = sub.add_parser(cmd, help=text)
         g = p.add_mutually_exclusive_group(required=True)
         g.add_argument("-b", "--boards", nargs="+", metavar="NAME").completer = complete_boards
-        arg = g.add_argument("-p", "--pis", nargs="+", metavar="PI",
-                             help="all boards of these Pis (host name or number)")
-        arg.completer = complete_pis
+        g.add_argument("-p", "--pis", nargs="+", type=int, metavar="N",
+                       choices=[host_number(h) for h in HOSTS],
+                       help="all boards of these Pis, by number (2 for radio-hil-2)")
         g.add_argument("-a", "--all", action="store_true", help="all boards")
     return parser
 
@@ -572,12 +501,10 @@ def main():
         cmd_build_flash(args.boards, args.folder, args.radio)
     elif args.cmd == "term":
         cmd_term(args.board)
-    elif args.cmd == "serial":
-        cmd_serial(args.board)
     elif args.cmd == "env":
         cmd_env(args.board, args.radio, args.unset)
     elif args.cmd == "ping":
-        from radio_hil.ping import cmd_ping      # needs breamctrl, only for this command
+        from radio_hil.ping import cmd_ping
         cmd_ping(args.boards, args.folder, args.size, args.count, args.interval)
     elif args.cmd == "reset":
         power("reset", args.boards, args.all, args.pis)

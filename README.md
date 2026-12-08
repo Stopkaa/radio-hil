@@ -7,7 +7,7 @@ switches boards on, off or resets them.
 
 ## Requirements
 
-- Python 3.8 or newer, `ssh`, `scp` and `make`
+- Python 3.10 or newer, `ssh`, `scp` and `make`
 - an account on the Pis with your SSH key (ask the admin, send them your
   **public** key, e.g. `~/.ssh/id_ed25519.pub`)
 - for `build-flash`: a local RIOT checkout with the toolchains for your boards
@@ -80,7 +80,7 @@ radio-hil fetch
 
 ### Tab completion
 
-Completes commands, options, board names, Pis and firmware files. Add to
+Completes commands, options, board names and firmware files. Add to
 `~/.bashrc`:
 
 ```sh
@@ -120,20 +120,13 @@ RIOT shell of a board (tmux, close with `Ctrl+B` then `&`):
 radio-hil term nrf52840dk-1
 ```
 
-Raw serial connection for scripts (no tmux, no lock), e.g. for `riotctrl`.
-In a terminal, leave it with `Ctrl+C`:
-
-```sh
-radio-hil serial nrf52840dk-1
-```
-
 Reset and power:
 
 ```sh
 radio-hil reset -b nrf52840dk-1  # power off and on, like the reset button
 radio-hil poweroff -a            # all boards off
 radio-hil poweron -b frdm-kw41z-1
-radio-hil poweroff -p radio-hil-2 # all boards of one Pi (or -p 2)
+radio-hil poweroff -p 2          # all boards of radio-hil-2
 ```
 
 `build-flash` builds every board with the make variables of its radio from
@@ -150,7 +143,7 @@ source <(radio-hil env --unset)         # undo it
 ```
 
 Let two boards ping each other (builds and flashes
-`examples/networking/gnrc/networking`, needs `breamctrl`):
+`examples/networking/gnrc/networking`, needs `breamctrl` on the Pis):
 
 ```sh
 radio-hil ping -b nrf52840dk-2 samr21-xpro-1 -s 10 -c 10 -i 30   # payload bytes, count, interval in ms
@@ -160,15 +153,6 @@ radio-hil ping -b nrf52840dk-2 samr21-xpro-1 -s 10 -c 10 -i 30   # payload bytes
 same time. With several boards, every output line starts with `[board name]`.
 
 `radio-hil <command> -h` shows the options of each command.
-
-## Interop test
-
-[`tests/interop`](tests/interop/README.md) lets every IEEE 802.15.4 radio in
-the HIL ping every other one, in both directions:
-
-```sh
-python tests/interop/interop_test.py --riotbase ~/RIOT --dut nrf52840dk
-```
 
 ## 802.15.4 sniffer in Wireshark
 
@@ -202,7 +186,7 @@ cannot be told apart, so only one of them per Pi.
 
 ## Good to know
 
-- **Locking**: `term`, `flash` and `build-flash` lock the board, `serial` does not. If someone
+- **Locking**: `term`, `flash` and `build-flash` lock the board. If someone
   else is using it, flashing is refused. `reset`, `poweron` and `poweroff` do **not** check
   locks, so make sure nobody else is working on the board.
 - **Firmware format**: `flash` needs the file the board's flasher expects,
